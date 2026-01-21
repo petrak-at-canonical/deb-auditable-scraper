@@ -3,10 +3,12 @@ use std::{fs::File, io::Read, path::PathBuf};
 use clap::Parser;
 use eyre::{Context, bail};
 use flate2::read::ZlibDecoder;
+use itertools::Itertools;
 use log::info;
 use object::{Object, ObjectSection};
 
 #[derive(Parser)]
+/// Find executables in a `.deb` file that have metadata as inserted by `cargo-auditable`.
 struct Args {
   /// Path to the .deb file to operate on
   deb_path: PathBuf,
@@ -15,10 +17,21 @@ struct Args {
   pretty_print: bool,
 }
 
-// Unfortunately there are a lot of stacked lifetimes in this code (because the two archive formats at play
-// both lend out entries to their constituents).
-// This means this is difficult to break down into smaller functions or smaller loops.
-// I did try. Sorry.
+/*
+  .deb files have a strange format. There's 3 levels of containerization going on.
+
+  A .deb file is an `ar` archive, which I guess is some compression format that no one uses anymore.
+  Inside it, there is a `data.tar.???` file, which may be compressed in different ways.
+  Inside *that* is all of the files to be installed, with the root of the data.tar corresponding to
+  the root of your filesystem.
+
+  Some of those files, hopefully, will be executables, which have sections.
+  If there is a section named `.dep-v0`, then it contains a zlib-compressed json string
+  representing the SBOM.
+
+  Of course, the .deb might have any number of files, but it will only have one data.tar.??? file
+  (if it's compliant) (no one's out there making noncompliant debs, right?)
+*/
 fn main() -> eyre::Result<()> {
   let args = Args::parse();
   env_logger::init();
@@ -26,36 +39,44 @@ fn main() -> eyre::Result<()> {
   let file = std::fs::File::open(args.deb_path)?;
   let mut ar = ar::Archive::new(file);
 
-  while let Some(ar_entry) = ar.next_entry() {
-    let ar_entry = ar_entry?;
-    if let Some(mut data_tar_file) = check_decompress_data_tar(ar_entry)? {
-      let mut data_tarchive = tar::Archive::new(&mut data_tar_file);
-      for tar_entry in data_tarchive.entries()? {
-        let mut tar_entry = tar_entry?;
-        match check_entry_for_auditable_metadata(&mut tar_entry) {
-          // this was some other random file
-          Ok(None) => {}
-          Ok(Some(meta)) => {
-            print!("{}: ", meta.path.display());
-            match &meta.audit_metadata {
-              MetadataType::None => print!("(no metadata)"),
-              // `Value` should never error on serialization, so we don't need ctx messages here
-              MetadataType::Success(v) => {
-                if args.pretty_print {
-                  serde_json::to_writer_pretty(std::io::stdout(), v)?;
-                } else {
-                  serde_json::to_writer(std::io::stdout(), v)?;
-                }
-              }
-              MetadataType::Malformed(err) => print!("(malformed: {})", err),
-            }
-            println!();
-          }
-          Err(oh_no) => return Err(oh_no),
+  // There is no way to use an ar::Archive with a for loop.
+  // So, emulate `find_map` using labeled breaks.
+  // Hopefully, this goto is not considered harmful.
+  let mut data_tar_file = 'found: {
+    while let Some(ar_entry) = ar.next_entry() {
+      let ar_entry = ar_entry?;
+      if let Some(data_tar_file) =
+        check_decompress_data_tar(ar_entry).context("when checking a file in the .deb")?
+      {
+        break 'found data_tar_file;
+      }
+    }
+    bail!("did not find a data.tar.??? file");
+  };
+
+  let mut data_tarchive = tar::Archive::new(&mut data_tar_file);
+  let metas = data_tarchive
+    .entries()?
+    .filter_map_ok(|mut tar_entry| check_entry_for_auditable_metadata(&mut tar_entry).transpose())
+    .flatten()
+    .collect::<Result<Vec<_>, _>>();
+  let metas = metas.context("fatal error while searching the data.tar.???")?;
+
+  for meta in metas {
+    print!("{}: ", meta.path.display());
+    match &meta.audit_metadata {
+      MetadataType::None => print!("(no metadata)"),
+      // `Value` should never error on serialization, so we don't need ctx messages here
+      MetadataType::Success(v) => {
+        if args.pretty_print {
+          serde_json::to_writer_pretty(std::io::stdout(), v)?;
+        } else {
+          serde_json::to_writer(std::io::stdout(), v)?;
         }
       }
-      return Ok(());
+      MetadataType::Malformed(err) => print!("(malformed: {})", err),
     }
+    println!();
   }
 
   Ok(())
@@ -129,6 +150,9 @@ fn check_entry_for_auditable_metadata<R: Read>(
     return Ok(None);
   };
 
+  // i would like to remove the leading `./` here,
+  // but the function to do that (Path::normalize_lexically) is unstable.
+  // Sigh.
   let path = entry
     .path()
     .context("somehow could not read a path in the data.tar")?
